@@ -23,4 +23,4 @@ echo "== release =="
 cargo build --release
 
 echo
-echo "gate passed: $(ls -lh target/release/vrcnext-bridge | awk '{print $5}') binary at target/release/vrcnext-bridge"
+echo "gate passed: $(ls -lh "${CARGO_TARGET_DIR:-target}/release/vrcnext-bridge" | awk '{print $5}') binary at ${CARGO_TARGET_DIR:-target}/release/vrcnext-bridge"
