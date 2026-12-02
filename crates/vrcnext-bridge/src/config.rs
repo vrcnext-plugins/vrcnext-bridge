@@ -19,6 +19,17 @@ pub(crate) enum SinkChoice {
     Freedesktop,
 }
 
+/// Parse one `--allow-origin`, refusing the opaque origins the guard handles itself.
+fn parse_allow_origin(value: &str) -> Result<String, String> {
+    if value == "null" || value == "file://" {
+        return Err(format!(
+            "{value} cannot be allow-listed: the bridge already accepts it on the /v1/ws \
+             upgrade, where the pairing token decides, and nowhere else by design"
+        ));
+    }
+    Ok(value.to_owned())
+}
+
 /// A loopback capability bridge for VRCNext plugins.
 ///
 /// Serves one WebSocket and `POST /v1/<service>/<method>` to the VRCNext page, nothing else. It
@@ -60,7 +71,9 @@ pub(crate) struct Config {
     /// Additional exact `Origin` values to accept, beyond loopback origins.
     ///
     /// Rarely needed. Every added origin is a site allowed to put notifications in front of you.
-    #[arg(long = "allow-origin")]
+    /// `null` and `file://` are refused here: the bridge already admits them on the socket upgrade
+    /// alone, and adding them would open the REST surface and CORS to every opaque context.
+    #[arg(long = "allow-origin", value_parser = parse_allow_origin)]
     pub(crate) allow_origins: Vec<String>,
 
     /// Sustained request ceiling, per second.
@@ -164,3 +177,6 @@ impl Config {
         if self.threads == 0 { 1 } else { self.threads }
     }
 }
+
+#[cfg(test)]
+mod tests;
