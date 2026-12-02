@@ -318,6 +318,8 @@ fn every_non_public_address_has_one_class() {
         ("fe80::1", Some(LinkLocal)),
         ("::ffff:169.254.169.254", Some(LinkLocal)),
         ("64:ff9b::a00:1", Some(Network)),
+        ("fec0::1", Some(Network)),
+        ("feff::1", Some(Network)),
         ("1.1.1.1", None),
         ("2606:4700::1111", None),
     ] {

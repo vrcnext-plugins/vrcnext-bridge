@@ -385,7 +385,10 @@ pub(crate) fn classify(ip: IpAddr) -> Option<AddressClass> {
     if (first & 0xffc0) == 0xfe80 {
         return Some(AddressClass::LinkLocal);
     }
-    (v6.is_multicast() || (first & 0xfe00) == 0xfc00).then_some(AddressClass::Network)
+    // fc00::/7 unique-local, and fec0::/10 site-local: deprecated, but still routed inside
+    // networks that never renumbered, so never public.
+    let site_local = (first & 0xffc0) == 0xfec0;
+    (v6.is_multicast() || (first & 0xfe00) == 0xfc00 || site_local).then_some(AddressClass::Network)
 }
 
 fn classify_v4(ip: Ipv4Addr) -> Option<AddressClass> {
