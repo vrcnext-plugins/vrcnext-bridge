@@ -90,3 +90,163 @@ fn a_clone_whose_remote_moved_on_reports_itself_behind() {
 
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// Set in the child process [`a_machine_wide_autocrlf_does_not_change_what_is_checked_out`]
+/// spawns, naming its scratch directory.
+const CHILD_DIR: &str = "VRCNEXT_TEST_GIT_CONFIG_CHILD";
+
+/// A one-commit repository holding `files` at its root, with LF line endings, signed as the
+/// plugin `demo` the way `sign-plugin.mjs` signs: over the committed bytes.
+fn signed_origin(dir: &std::path::Path, files: &[(&str, &str)]) {
+    use ed25519_dalek::Signer as _;
+    use gix::objs::tree::{Entry, EntryKind};
+
+    let repo = origin(dir);
+    for (name, content) in files {
+        std::fs::write(dir.join(name), content).unwrap();
+    }
+    let digest = crate::signing::tree_digest(dir).unwrap();
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let signature = key.sign(&crate::signing::message("demo", &digest));
+    let sig = serde_json::json!({
+        "version": 1,
+        "algorithm": "ed25519",
+        "id": "demo",
+        "publicKey": crate::signing::hex(&key.verifying_key().to_bytes()),
+        "digest": digest,
+        "signature": crate::signing::hex(&signature.to_bytes()),
+        "signedAt": 1_759_000_000,
+    })
+    .to_string();
+    std::fs::write(dir.join(crate::signing::SIGNATURE_FILE), &sig).unwrap();
+
+    let mut all: Vec<(String, String)> = files
+        .iter()
+        .map(|(n, c)| ((*n).to_owned(), (*c).to_owned()))
+        .collect();
+    all.push((crate::signing::SIGNATURE_FILE.to_owned(), sig));
+    all.sort();
+    let entries = all
+        .iter()
+        .map(|(name, content)| Entry {
+            mode: EntryKind::Blob.into(),
+            filename: name.as_str().into(),
+            oid: repo.write_blob(content).unwrap().detach(),
+        })
+        .collect();
+    let tree = repo
+        .write_object(gix::objs::Tree { entries })
+        .unwrap()
+        .detach();
+    let parent = repo.head_id().unwrap().detach();
+    repo.commit("HEAD", "signed", tree, [parent]).unwrap();
+}
+
+const LF_SOURCE: &str = "export default {\n  id: 'demo',\n};\n";
+
+#[test]
+fn a_machine_wide_autocrlf_does_not_change_what_is_checked_out() {
+    // On Windows, Git for Windows (scoop's too) sets `core.autocrlf=true` in its system config.
+    // The clone read it, wrote CRLF, and every install failed as unsigned. Configuration comes
+    // from the environment, which a test cannot change for its own process without `unsafe`, so
+    // this re-runs the test binary with `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_GLOBAL`, `HOME` and
+    // `XDG_CONFIG_HOME` all pointing at a config that sets it.
+    let dir = std::env::temp_dir().join(format!("vrcnext-git-autocrlf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("gitconfig");
+    std::fs::write(&config, "[core]\n\tautocrlf = true\n\teol = crlf\n").unwrap();
+
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "git::tests::autocrlf_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env(CHILD_DIR, &dir)
+        .env("GIT_CONFIG_SYSTEM", &config)
+        .env("GIT_CONFIG_GLOBAL", &config)
+        .env("HOME", &dir)
+        .env("USERPROFILE", &dir)
+        .env("XDG_CONFIG_HOME", &dir)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+#[ignore = "run by a_machine_wide_autocrlf_does_not_change_what_is_checked_out, with its environment"]
+fn autocrlf_child() {
+    let Some(dir) = std::env::var_os(CHILD_DIR).map(std::path::PathBuf::from) else {
+        return;
+    };
+    let remote = dir.join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    signed_origin(&remote, &[("main.ts", LF_SOURCE)]);
+
+    // The environment really does carry the setting: a clone trusting the machine converts.
+    let trusting = dir.join("trusting");
+    let mut prepare = gix::prepare_clone(remote.to_str().unwrap(), &trusting).unwrap();
+    let (mut checkout, _) = prepare
+        .fetch_then_checkout(
+            gix::progress::Discard,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    checkout
+        .main_worktree(
+            gix::progress::Discard,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+    let converted = std::fs::read_to_string(trusting.join("main.ts")).unwrap();
+    assert!(
+        converted.contains("\r\n"),
+        "the injected config was not read: {converted:?}"
+    );
+
+    let clone = dir.join("clone");
+    super::GixGit
+        .clone_repo(remote.to_str().unwrap(), &clone)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(clone.join("main.ts")).unwrap(),
+        LF_SOURCE
+    );
+    crate::signing::verify(&clone, "demo").unwrap();
+}
+
+#[test]
+fn gitattributes_line_endings_do_not_change_what_is_checked_out() {
+    // A plugin's own `.gitattributes` applies whatever the machine's config says. The signer
+    // digests committed blobs, so the checkout has to hold them unconverted.
+    let dir = std::env::temp_dir().join(format!("vrcnext-git-attrs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let remote = dir.join("remote");
+    std::fs::create_dir_all(&remote).unwrap();
+    signed_origin(
+        &remote,
+        &[
+            (".gitattributes", "* text eol=crlf\n*.ts ident\n"),
+            ("main.ts", "// $Id$\nexport default 1;\n"),
+        ],
+    );
+
+    let clone = dir.join("clone");
+    super::GixGit
+        .clone_repo(remote.to_str().unwrap(), &clone)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(clone.join("main.ts")).unwrap(),
+        "// $Id$\nexport default 1;\n"
+    );
+    crate::signing::verify(&clone, "demo").unwrap();
+    std::fs::remove_dir_all(dir).ok();
+}

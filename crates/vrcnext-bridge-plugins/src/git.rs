@@ -148,15 +148,74 @@ fn depth(n: u32) -> gix::remote::fetch::Shallow {
 
 fn clone_inner(url: &str, dest: &Path, interrupt: &AtomicBool) -> Result<String, GitError> {
     let failed = |error: gix::Error| GitError::Clone(sanitise(&error.to_string()));
-    let mut prepare = gix::prepare_clone(url, dest)
-        .map_err(failed)?
-        .with_shallow(depth(CLONE_DEPTH));
+    let mut prepare = gix::clone::PrepareFetch::new(
+        url,
+        dest,
+        gix::create::Kind::WithWorktree,
+        gix::create::Options::default(),
+        clone_open_options(),
+    )
+    .map_err(failed)?
+    .with_shallow(depth(CLONE_DEPTH));
     let (mut checkout, _) = prepare
         .fetch_then_checkout(Discard, interrupt)
         .map_err(failed)?;
     let (repo, _) = checkout.main_worktree(Discard, interrupt).map_err(failed)?;
+    restore_committed_bytes(&repo).map_err(failed)?;
     let head = repo.head_id().map_err(failed)?;
     Ok(head.to_string())
+}
+
+/// How a clone is opened: from its own `.git/config` only.
+///
+/// `gix::prepare_clone` trusts the machine fully, so it reads the git installation's, the
+/// system's and the user's configuration, as `git` does. A Windows Git sets `core.autocrlf=true`
+/// in its system config, which turned every LF into CRLF on checkout, so the tree digest no longer
+/// matched the one `sign-plugin.mjs` takes from git's objects and every install failed as
+/// unsigned. The same configuration can also name filter drivers — programs, such as `git-lfs` —
+/// that a checkout would run, and the bridge never runs a program a repository chose.
+///
+/// The environment stays closed too (`GIT_CONFIG_*`, `HOME`, `XDG_CONFIG_HOME`), except the
+/// HTTP transport's variables, so a proxy the user set still carries the clone.
+fn clone_open_options() -> gix::open::Options {
+    let mut permissions = gix::open::Permissions::isolated();
+    permissions.env.http_transport = gix::sec::Permission::Allow;
+    gix::open::Options::isolated().permissions(permissions)
+}
+
+/// Rewrite every checked-out file whose bytes differ from its committed blob.
+///
+/// Isolated configuration removes `core.autocrlf`, but the repository's own `.gitattributes`
+/// still applies on checkout: `text eol=crlf`, `ident` or `working-tree-encoding` would change
+/// the bytes written, and `gix` offers no switch to ignore in-tree attributes. The signer digests
+/// the committed blobs, and the build must compile exactly what was signed, so the working tree
+/// is made to hold them byte for byte. Only regular files the checkout itself wrote are touched;
+/// a symlink is left for the signature check to refuse.
+fn restore_committed_bytes(repo: &gix::Repository) -> gix::Result<()> {
+    let Some(workdir) = repo.workdir() else {
+        return Ok(());
+    };
+    let index = repo.open_index()?;
+    for entry in index.entries() {
+        if !matches!(
+            entry.mode,
+            gix::index::entry::Mode::FILE | gix::index::entry::Mode::FILE_EXECUTABLE
+        ) {
+            continue;
+        }
+        let relative = gix::path::try_from_bstr(entry.path(&index))?;
+        let path = workdir.join(relative);
+        let is_file = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file());
+        if !is_file {
+            continue;
+        }
+        let blob = repo.find_object(entry.id)?;
+        let on_disk = std::fs::read(&path).map_err(gix::Error::from_error)?;
+        if on_disk != blob.data {
+            std::fs::write(&path, &blob.data).map_err(gix::Error::from_error)?;
+        }
+    }
+    Ok(())
 }
 
 fn fetch_inner(path: &Path, interrupt: &AtomicBool) -> Result<RemoteStatus, GitError> {
