@@ -187,8 +187,9 @@ pub(crate) enum Caller {
     /// refused), or a request a browser sent without an `Origin` — an `<img>` or `<link>` pointed
     /// at the bridge from some other site, which carries `Sec-Fetch-Site` but no `Origin`.
     Untrusted,
-    /// `Origin: null`: VRCNext's `file://` page on Windows, or any sandboxed or opaque context on
-    /// any site. Admitted to the socket upgrade only, where the token decides; charged to a bucket
+    /// `Origin: null` or exactly `Origin: file://`: VRCNext's `file://` page on Windows (its
+    /// fetches and its socket handshake respectively), or any sandboxed or opaque context on any
+    /// site. Admitted to the socket upgrade only, where the token decides; charged to a bucket
     /// of its own, so guessing from such a context neither drains the loopback page's bucket nor
     /// is free.
     Opaque,
@@ -211,7 +212,7 @@ pub(crate) struct Guard {
     opaque: RateLimiter,
 }
 
-/// The one route an `Origin: null` caller may reach.
+/// The one route an `Origin: null` or `Origin: file://` caller may reach.
 pub(crate) const SOCKET_PATH: &str = "/v1/ws";
 
 /// The `Origin` a browser sends for a `file://` page's fetches and every opaque context.
