@@ -134,7 +134,7 @@ impl EsbuildBuilder {
         let outcome = run_esbuild(&self.paths, &staged, &metafile)
             .and_then(|()| read_metafile(&metafile))
             .and_then(|meta| check_inputs(&meta, plugins).map_err(BuildError::Boundary))
-            .and_then(|()| write_theme_info(self.paths.theme_dir()))
+            .and_then(|()| write_theme_info(&self.paths))
             .and_then(|()| self.promote(&staged));
         // Whatever happened, the staging directory is scratch; only the renames are a result.
         let _ = std::fs::remove_dir_all(&staging);
@@ -393,14 +393,39 @@ fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<String
 }
 
 /// `info.json`, which VRCNext expects beside a theme's files.
-fn write_theme_info(theme_dir: &Path) -> Result<(), BuildError> {
+///
+/// The theme is the plugin host, so its version is the host's, read from the sources this build
+/// compiled; the bridge's own version said nothing about what VRCNext was showing.
+fn write_theme_info(paths: &Paths) -> Result<(), BuildError> {
+    let version = host_version(&paths.root().join(HOST_VERSION_FILE));
     let info = serde_json::json!({
         "author": "vrcnext-plugins",
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": version.as_deref().unwrap_or("unknown"),
     });
-    let path = theme_dir.join("info.json");
+    let path = paths.theme_dir().join("info.json");
     write_atomic(&path, &serde_json::to_vec_pretty(&info).unwrap_or_default())
         .map_err(|error| BuildError::Write(path.display().to_string(), error.to_string()))
+}
+
+/// Where the host sources declare their version, relative to the data directory.
+const HOST_VERSION_FILE: &str = "host/packages/host/src/api-version.ts";
+
+/// The host's `API_VERSION`, which is also its release version, if the file declares one that
+/// looks like a version: digits, letters, `.`, `-` and `+`, at most 32 of them.
+fn host_version(file: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(file).ok()?;
+    text.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("export const API_VERSION")?;
+        let quoted = rest.trim_start().strip_prefix('=')?.trim();
+        let quote = quoted.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+        let value = quoted.get(1..)?.split(quote).next()?;
+        let plausible = !value.is_empty()
+            && value.len() <= 32
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'));
+        plausible.then(|| value.to_owned())
+    })
 }
 
 fn truncate(text: &str, max_chars: usize) -> String {

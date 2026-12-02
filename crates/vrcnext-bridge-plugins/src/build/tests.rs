@@ -91,6 +91,11 @@ fn a_verified_binary_is_spawned_and_the_bundle_renamed_into_place() {
     std::fs::create_dir_all(paths.bin_dir()).unwrap();
     std::fs::create_dir_all(paths.root().join("host/packages/host/src")).unwrap();
     std::fs::write(paths.root().join(super::HOST_ENTRY), "").unwrap();
+    std::fs::write(
+        paths.root().join(super::HOST_VERSION_FILE),
+        "export const API_VERSION = '0.9.2';\n",
+    )
+    .unwrap();
     let script = "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --outfile=*) out=\"${a#--outfile=}\";; \
                   --metafile=*) meta=\"${a#--metafile=}\";; esac; done\n\
                   printf '%s\\n' \"$@\" > \"$out\"\nprintf '{}' > \"$out.map\"\n\
@@ -108,7 +113,8 @@ fn a_verified_binary_is_spawned_and_the_bundle_renamed_into_place() {
     assert!(argv.contains("--metafile="));
     assert!(paths.bundle().with_extension("js.map").is_file());
     assert!(!super::staging_bundle(&paths).exists());
-    assert!(paths.theme_dir().join("info.json").is_file());
+    let info = std::fs::read_to_string(paths.theme_dir().join("info.json")).unwrap();
+    assert!(info.contains("\"version\": \"0.9.2\""), "{info}");
     assert!(paths.static_plugins().is_file());
 
     // A failing run leaves the previous bundle alone.
@@ -249,4 +255,24 @@ fn an_erased_type_import_is_not_an_edge() {
 #[test]
 fn a_metafile_without_inputs_is_refused() {
     assert!(check_inputs(&serde_json::json!({}), &ids(&[])).is_err());
+}
+
+#[test]
+fn the_theme_carries_the_host_version_not_the_bridge_s() {
+    let dir = scratch_dir("host-version");
+    let file = dir.join("api-version.ts");
+    std::fs::write(
+        &file,
+        "/** The API this host implements. */\nexport const API_VERSION = '0.9.2';\n",
+    )
+    .unwrap();
+    assert_eq!(super::host_version(&file).as_deref(), Some("0.9.2"));
+
+    std::fs::write(&file, "export const API_VERSION = \"1.0.0-rc.1\";\n").unwrap();
+    assert_eq!(super::host_version(&file).as_deref(), Some("1.0.0-rc.1"));
+
+    // Anything that is not plainly a version is not copied into VRCNext's theme list.
+    std::fs::write(&file, "export const API_VERSION = '<img src=x>';\n").unwrap();
+    assert_eq!(super::host_version(&file), None);
+    assert_eq!(super::host_version(&dir.join("missing.ts")), None);
 }
