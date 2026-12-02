@@ -153,7 +153,7 @@ fn clone_inner(url: &str, dest: &Path, interrupt: &AtomicBool) -> Result<String,
         dest,
         gix::create::Kind::WithWorktree,
         gix::create::Options::default(),
-        clone_open_options(),
+        isolated_open_options(),
     )
     .map_err(failed)?
     .with_shallow(depth(CLONE_DEPTH));
@@ -176,8 +176,9 @@ fn clone_inner(url: &str, dest: &Path, interrupt: &AtomicBool) -> Result<String,
 /// that a checkout would run, and the bridge never runs a program a repository chose.
 ///
 /// The environment stays closed too (`GIT_CONFIG_*`, `HOME`, `XDG_CONFIG_HOME`), except the
-/// HTTP transport's variables, so a proxy the user set still carries the clone.
-fn clone_open_options() -> gix::open::Options {
+/// HTTP transport's variables, so a proxy the user set still carries the clone. Update checks open
+/// an installed plugin's repository the same way.
+fn isolated_open_options() -> gix::open::Options {
     let mut permissions = gix::open::Permissions::isolated();
     permissions.env.http_transport = gix::sec::Permission::Allow;
     gix::open::Options::isolated().permissions(permissions)
@@ -218,9 +219,19 @@ fn restore_committed_bytes(repo: &gix::Repository) -> gix::Result<()> {
     Ok(())
 }
 
+/// The identity the reflog records for a fetch's ref updates. Isolated configuration has no
+/// `user.*`, and `gix` refuses to update a ref without a committer; a clone supplies its own.
+const FETCH_IDENTITY: [&str; 2] = [
+    "committer.name=vrcnext-bridge",
+    "committer.email=vrcnext-bridge@localhost",
+];
+
 fn fetch_inner(path: &Path, interrupt: &AtomicBool) -> Result<RemoteStatus, GitError> {
-    let repo =
-        gix::open(path).map_err(|error| GitError::NotARepository(sanitise(&error.to_string())))?;
+    let repo = gix::open_opts(
+        path,
+        isolated_open_options().config_overrides(FETCH_IDENTITY),
+    )
+    .map_err(|error| GitError::NotARepository(sanitise(&error.to_string())))?;
     let failed = |error: gix::Error| GitError::Fetch(sanitise(&error.to_string()));
 
     let current = repo.head_id().map_err(failed)?.detach();
