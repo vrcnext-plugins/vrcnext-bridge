@@ -64,7 +64,10 @@ pub(crate) fn build_services(
     registry.register(Arc::new(NotifyService::new(build_sinks(config))) as Arc<dyn Service>);
     registry.register(Arc::new(LogService::new(Arc::clone(&log_writer))) as Arc<dyn Service>);
     registry.register(Arc::new(StateService::new(state)) as Arc<dyn Service>);
-    registry.register(Arc::new(HttpService::new()) as Arc<dyn Service>);
+    // Told the bridge's own port, so no `allowLocal` request can be pointed back at it.
+    registry.register(
+        Arc::new(HttpService::with_bridge_port(config.listen.port())) as Arc<dyn Service>,
+    );
     // Registered whether or not VRCNext's databases are there: a missing file is an answer the
     // page can act on, and hiding the service would make the whole capability undiscoverable on a
     // machine where VRCNext simply has not written one yet.

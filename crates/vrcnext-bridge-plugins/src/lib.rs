@@ -35,7 +35,7 @@ pub mod trust;
 pub use build::{BuildReport, Builder, EsbuildBuilder};
 pub use git::{Git, GixGit};
 pub use manifest::Manifest;
-pub use outbound::HttpService;
+pub use outbound::{AddressClass, HttpService};
 pub use service::PluginsService;
 pub use signing::{SignatureError, VerifiedSignature, tree_digest, verify};
 pub use sql::SqlService;

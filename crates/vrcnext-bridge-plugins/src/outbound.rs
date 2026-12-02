@@ -10,13 +10,19 @@
 //! other non-public ranges are refused, both as literals in the URL and as what a name resolves
 //! to.
 //!
-//! Unless the request says `allowLocal: true`. The host sets that for a plugin holding the
-//! `network:local` permission — granted by the user at a high-risk warning — and only after
-//! asking about that host in words that say it is on this computer or its network. Then every
-//! address is reachable, loopback included. The bridge cannot check that grant itself: it knows
-//! the paired page, not which plugin inside it is asking, so the flag is the host's word. That is
-//! the same trust it already extends to the page for every other service; what the flag adds is
-//! that the default stays closed and opening it is an explicit, visible field.
+//! Unless the request names an [`AddressClass`] in `allowLocal`: `"network"` (private, CGNAT,
+//! ULA), `"computer"` (loopback, unspecified) or `"link-local"` (which holds the cloud metadata
+//! address). The host sets it for a plugin holding the `network:local` permission — granted by
+//! the user at a high-risk warning — and only after asking about that host in words naming that
+//! class. The request then reaches public addresses and addresses of that one class, nothing
+//! else, so a name that re-resolves somewhere of another class between the prompt and the
+//! connect is refused, with the class it found, rather than reached under the user's answer to a
+//! different question. The bridge's own port stays refused whatever is named.
+//!
+//! The bridge cannot check the grant itself: it knows the paired page, not which plugin inside it
+//! is asking, so the field is the host's word. That is the same trust it already extends to the
+//! page for every other service; what the field adds is that the default stays closed and opening
+//! it is explicit, visible and narrowed to one class.
 //!
 //! That is deliberately more reach than the page has, and it is why the host asks the user about
 //! the concrete host before every first request to it. This service does not decide who may call
@@ -113,13 +119,60 @@ pub enum HttpError {
     /// loopback, a private or link-local network, or another range that names this machine or
     /// its neighbours rather than a server somewhere else.
     ///
-    /// The message starts with the stable sub-code `not_public`, which is how the host tells this
-    /// refusal from any other and asks the user about a local address.
-    #[error("not_public: {0} is not a public address")]
-    NotPublic(String),
+    /// The message starts with the stable sub-code `not_public` and then the class that was
+    /// found, which is how the host tells this refusal from any other and knows what to ask about.
+    #[error("not_public: {class}: {shown} is not a public address")]
+    NotPublic {
+        /// What the refused address is.
+        class: AddressClass,
+        /// The host, and the address when a name resolved to it.
+        shown: String,
+    },
     /// The request did not complete.
     #[error("{0}")]
     Failed(String),
+}
+
+/// What kind of non-public address something is, as far as `allowLocal` is concerned.
+///
+/// Three classes because they are three different answers for the user: a device on their own
+/// network, a program on this computer (where the bridge and its pairing token live), and the
+/// link-local range that holds the cloud metadata address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AddressClass {
+    /// Private (RFC 1918, `fc00::/7`), shared/CGNAT, multicast, broadcast and reserved ranges.
+    Network,
+    /// Loopback and unspecified addresses, and `0.0.0.0/8`.
+    Computer,
+    /// `169.254.0.0/16` and `fe80::/10`, including `169.254.169.254`.
+    LinkLocal,
+}
+
+impl AddressClass {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Computer => "computer",
+            Self::LinkLocal => "link-local",
+        }
+    }
+
+    /// Which of the service's clients serves this class; `0` is the public-only one.
+    pub(crate) const fn client_index(class: Option<Self>) -> usize {
+        match class {
+            None => 0,
+            Some(Self::Network) => 1,
+            Some(Self::Computer) => 2,
+            Some(Self::LinkLocal) => 3,
+        }
+    }
+}
+
+impl std::fmt::Display for AddressClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
 }
 
 impl From<HttpError> for ServiceError {
@@ -144,9 +197,10 @@ struct Request {
     body: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
-    /// Reach addresses that are not public. Set by the host for a plugin granted `network:local`.
+    /// The one class of non-public address this request may also reach. Set by the host for a
+    /// plugin granted `network:local`, after asking about the host as that class.
     #[serde(default)]
-    allow_local: bool,
+    allow_local: Option<AddressClass>,
 }
 
 /// Methods this service makes. Anything else is refused rather than forwarded blindly.
@@ -158,32 +212,43 @@ const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 /// are shared across calls. Building it needs a thread of its own, which is why it is not made
 /// at startup: a bridge nobody asks for a request never pays for one.
 ///
-/// There are two clients, differing only in their resolver: one hands on public addresses alone,
-/// the other — used for `allowLocal` requests — every address. Two clients rather than one with
-/// a switch, so the choice is made once per request and a pooled connection opened for a local
-/// request can never be reused by a public-only one.
+/// There is one client per reach — public only, and public plus each [`AddressClass`] — differing
+/// only in their resolver. Separate clients rather than one with a switch, so a pooled connection
+/// opened for one class can never be reused by a request allowed another, or none.
 #[derive(Debug, Default)]
 pub struct HttpService {
-    client: OnceLock<Result<reqwest::blocking::Client, String>>,
-    local_client: OnceLock<Result<reqwest::blocking::Client, String>>,
+    clients: [OnceLock<Result<reqwest::blocking::Client, String>>; 4],
+    bridge_port: Option<u16>,
 }
 
 impl HttpService {
-    /// A service with no client built yet.
+    /// A service with no client built yet, that knows of no bridge port to keep itself from.
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            client: OnceLock::new(),
-            local_client: OnceLock::new(),
+            clients: [const { OnceLock::new() }; 4],
+            bridge_port: None,
         }
     }
 
-    fn client(&self, allow_local: bool) -> Result<&reqwest::blocking::Client, HttpError> {
-        let cell = if allow_local {
-            &self.local_client
-        } else {
-            &self.client
-        };
+    /// A service that refuses `port` on this computer: the bridge's own listening port, which
+    /// answers to the pairing token and has no business receiving a plugin's request.
+    #[must_use]
+    pub const fn with_bridge_port(port: u16) -> Self {
+        Self {
+            clients: [const { OnceLock::new() }; 4],
+            bridge_port: Some(port),
+        }
+    }
+
+    pub(crate) fn client(
+        &self,
+        allow_local: Option<AddressClass>,
+    ) -> Result<&reqwest::blocking::Client, HttpError> {
+        let cell = self
+            .clients
+            .get(AddressClass::client_index(allow_local))
+            .ok_or_else(|| HttpError::Failed("no client for that reach".to_owned()))?;
         cell.get_or_init(|| {
             reqwest::blocking::Client::builder()
                 // Identifies the bridge to the far end, so an operator seeing this traffic can
@@ -196,7 +261,8 @@ impl HttpService {
                 // Every name is resolved here and only public addresses are handed on, so a
                 // name that resolves — or later re-resolves — to this machine or its network
                 // is never connected to.
-                // `allowLocal` requests are the exception, and get a client of their own.
+                // `allowLocal` requests are the exception, one class each, with clients of their
+                // own.
                 .dns_resolver(Arc::new(PublicResolver { allow_local }))
                 // A proxy would be the one resolving the target, out of this check's sight.
                 .no_proxy()
@@ -214,6 +280,9 @@ impl HttpService {
         let request: Request =
             serde_json::from_value(params).map_err(|error| HttpError::BadUrl(error.to_string()))?;
         let url = parse_url(&request.url, request.allow_local)?;
+        if let Some(class) = request.allow_local {
+            check_local_request(&url, class, &request.headers, self.bridge_port)?;
+        }
         let method = parse_method(request.method.as_deref())?;
         let body = request.body.unwrap_or_default();
         if body.len() > MAX_REQUEST_BYTES {
@@ -251,8 +320,11 @@ impl HttpService {
 
 /// `http(s)` only, and absolute. Anything else never reaches the client.
 ///
-/// An address literal that is not public is refused unless `allow_local` is set.
-pub(crate) fn parse_url(text: &str, allow_local: bool) -> Result<reqwest::Url, HttpError> {
+/// An address literal that is not public is refused unless `allow_local` names its class.
+pub(crate) fn parse_url(
+    text: &str,
+    allow_local: Option<AddressClass>,
+) -> Result<reqwest::Url, HttpError> {
     let url = reqwest::Url::parse(text).map_err(|error| HttpError::BadUrl(error.to_string()))?;
     match url.scheme() {
         "http" | "https" => {}
@@ -275,41 +347,88 @@ pub(crate) fn parse_url(text: &str, allow_local: bool) -> Result<reqwest::Url, H
         .trim_end_matches(']')
         .parse::<IpAddr>()
         .ok();
-    if let Some(ip) = literal.filter(|ip| !allow_local && !is_public(*ip)) {
-        return Err(HttpError::NotPublic(ip.to_string()));
+    if let Some(ip) = literal {
+        if let Some(class) = classify(ip).filter(|class| Some(*class) != allow_local) {
+            return Err(HttpError::NotPublic {
+                class,
+                shown: ip.to_string(),
+            });
+        }
     }
     Ok(url)
 }
 
-/// Whether `ip` is an address on the public internet.
+/// The class of a non-public address, or `None` for a public one.
 ///
-/// Refused: unspecified, loopback, private (RFC 1918 and `fc00::/7`), link-local (which holds
-/// the cloud metadata address `169.254.169.254`, and `fe80::/10`), shared/CGNAT
-/// (`100.64.0.0/10`), `0.0.0.0/8`, broadcast, reserved (`240.0.0.0/4`), multicast, and any IPv6
-/// address that embeds one of those IPv4 addresses (IPv4-mapped, IPv4-compatible, NAT64).
-pub(crate) fn is_public(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => is_public_v4(ip),
-        IpAddr::V6(ip) => {
-            let segments = ip.segments();
-            let [first, .., high, low] = segments;
-            let embedded = ip.to_ipv4_mapped().or_else(|| {
-                let prefix = matches!(
-                    segments,
-                    [0x64, 0xff9b, 0, 0, 0, 0, _, _] | [0, 0, 0, 0, 0, 0, _, _]
-                );
-                prefix.then(|| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)))
-            });
-            if let Some(v4) = embedded {
-                return is_public_v4(v4);
-            }
-            !(ip.is_unspecified()
-                || ip.is_loopback()
-                || ip.is_multicast()
-                || (first & 0xfe00) == 0xfc00
-                || (first & 0xffc0) == 0xfe80)
+/// IPv6 forms that embed an IPv4 address (IPv4-mapped, IPv4-compatible such as `::7f00:1`, NAT64)
+/// take the class of the address they embed.
+pub(crate) fn classify(ip: IpAddr) -> Option<AddressClass> {
+    let v6 = match ip {
+        IpAddr::V4(v4) => return classify_v4(v4),
+        IpAddr::V6(v6) => v6,
+    };
+    let segments = v6.segments();
+    let [first, .., high, low] = segments;
+    let embedded = v6.to_ipv4_mapped().or_else(|| {
+        let prefix = matches!(
+            segments,
+            [0x64, 0xff9b, 0, 0, 0, 0, _, _] | [0, 0, 0, 0, 0, 0, _, _]
+        );
+        prefix.then(|| Ipv4Addr::from((u32::from(high) << 16) | u32::from(low)))
+    });
+    if let Some(v4) = embedded {
+        return classify_v4(v4);
+    }
+    if v6.is_unspecified() || v6.is_loopback() {
+        return Some(AddressClass::Computer);
+    }
+    if (first & 0xffc0) == 0xfe80 {
+        return Some(AddressClass::LinkLocal);
+    }
+    (v6.is_multicast() || (first & 0xfe00) == 0xfc00).then_some(AddressClass::Network)
+}
+
+fn classify_v4(ip: Ipv4Addr) -> Option<AddressClass> {
+    if ip.is_unspecified() || ip.is_loopback() || ip.octets()[0] == 0 {
+        return Some(AddressClass::Computer);
+    }
+    if ip.is_link_local() {
+        return Some(AddressClass::LinkLocal);
+    }
+    (!is_public_v4(ip)).then_some(AddressClass::Network)
+}
+
+/// Refusals that apply only to a request allowed onto a non-public address.
+///
+/// - The bridge's own port on this computer: it answers to the pairing token. Refused for any
+///   host once the class is `computer`, since the name is only what this request calls it.
+/// - `Origin` and `Sec-Fetch-*`: a local service may trust a loopback `Origin`, or the absence of
+///   the browser's fetch metadata, as proof the request came from a page it served — the bridge
+///   itself treats a request with no `Origin` as a trusted local caller. A plugin writing them
+///   would borrow that trust.
+pub(crate) fn check_local_request(
+    url: &reqwest::Url,
+    class: AddressClass,
+    headers: &BTreeMap<String, String>,
+    bridge_port: Option<u16>,
+) -> Result<(), HttpError> {
+    if class == AddressClass::Computer
+        && bridge_port.is_some()
+        && url.port_or_known_default() == bridge_port
+    {
+        return Err(HttpError::BadUrl(
+            "the bridge's own port is never a request's target".to_owned(),
+        ));
+    }
+    for name in headers.keys() {
+        let lower = name.to_ascii_lowercase();
+        if lower == "origin" || lower.starts_with("sec-fetch-") {
+            return Err(HttpError::BadHeader(format!(
+                "{name} cannot be set on a request to a local address"
+            )));
         }
     }
+    Ok(())
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
@@ -330,9 +449,9 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 /// Doing it at resolution rather than once up front is what defeats DNS rebinding — there is no
 /// second lookup between the check and the connect for a name to change its answer in.
 ///
-/// With `allow_local` it hands on every address, for a request the host marked `allowLocal`.
+/// With `allow_local` it also hands on addresses of that one class.
 struct PublicResolver {
-    allow_local: bool,
+    allow_local: Option<AddressClass>,
 }
 
 impl reqwest::dns::Resolve for PublicResolver {
@@ -360,22 +479,28 @@ impl reqwest::dns::Resolve for PublicResolver {
 
 /// The addresses `host` resolved to that a request may connect to, or why none may.
 ///
-/// Public addresses always; every address when `allow_local` is set. Kept apart from the
-/// resolver so it can be checked with addresses handed in, without a lookup.
+/// Public addresses always, and addresses of the `allow_local` class when one is named. When
+/// none is left the refusal names the class of the first address found, so the host can ask
+/// about exactly that. Kept apart from the resolver so it can be checked with addresses handed
+/// in, without a lookup.
 pub(crate) fn admit(
     host: &str,
     found: Vec<SocketAddr>,
-    allow_local: bool,
+    allow_local: Option<AddressClass>,
 ) -> Result<Vec<SocketAddr>, HttpError> {
-    let shown = found
-        .first()
-        .map_or_else(|| host.to_owned(), |addr| format!("{host} ({})", addr.ip()));
+    let refused = found
+        .iter()
+        .find_map(|addr| classify(addr.ip()).map(|class| (class, addr.ip())));
     let admitted: Vec<SocketAddr> = found
         .into_iter()
-        .filter(|addr| allow_local || is_public(addr.ip()))
+        .filter(|addr| classify(addr.ip()).is_none_or(|class| Some(class) == allow_local))
         .collect();
     if admitted.is_empty() {
-        return Err(HttpError::NotPublic(shown));
+        let (class, shown) = refused.map_or_else(
+            || (AddressClass::Network, host.to_owned()),
+            |(class, ip)| (class, format!("{host} ({ip})")),
+        );
+        return Err(HttpError::NotPublic { class, shown });
     }
     Ok(admitted)
 }
@@ -552,7 +677,7 @@ impl Service for HttpService {
             // the page cannot, and it is why the non-public ranges are refused.
             "refusedHeaders": CREDENTIAL_HEADERS,
             "credentials": "a request may not carry Authorization, Proxy-Authorization, Cookie or Set-Cookie, and a URL may not carry userinfo; there is no cookie jar. Use the scheme the API names, such as a query parameter or X-Api-Key",
-            "reach": "public internet hosts, not limited to hosts that allow cross-origin reads; loopback, private, link-local, CGNAT, multicast and other non-public addresses are refused, by name or by literal (error not_public), unless the request sets allowLocal, which the host does only for a plugin granted network:local",
+            "reach": "public internet hosts, not limited to hosts that allow cross-origin reads; loopback, private, link-local, CGNAT, multicast and other non-public addresses are refused, by name or by literal (error not_public), unless the request names one class in allowLocal (network, computer or link-local), which the host does only for a plugin granted network:local; that request reaches public addresses and that class alone, never the bridge's own port, and may not set Origin or Sec-Fetch-*",
         })
     }
 

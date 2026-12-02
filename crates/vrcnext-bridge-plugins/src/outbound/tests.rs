@@ -11,14 +11,19 @@ use serde_json::{Value, json};
 use vrcnext_bridge_core::Service;
 
 use super::{
-    CREDENTIAL_HEADERS, HttpError, HttpService, MAX_HEADERS, MAX_REQUEST_BYTES, admit,
-    assert_no_credentials, check_header, is_public, outbound_headers, parse_method, parse_url,
-    read_capped,
+    AddressClass, CREDENTIAL_HEADERS, HttpError, HttpService, MAX_HEADERS, MAX_REQUEST_BYTES,
+    admit, assert_no_credentials, check_header, check_local_request, classify, outbound_headers,
+    parse_method, parse_url, read_capped,
 };
+
+/// Whether `ip` is public: what every request without `allowLocal` may reach.
+fn is_public(ip: std::net::IpAddr) -> bool {
+    classify(ip).is_none()
+}
 
 /// The URL check as every request without `allowLocal` sees it.
 fn parse_url_public(text: &str) -> Result<reqwest::Url, HttpError> {
-    parse_url(text, false)
+    parse_url(text, None)
 }
 
 #[test]
@@ -264,7 +269,7 @@ fn non_public_addresses_are_refused_as_literals() {
         "http://[64:ff9b::a00:1]/",
     ] {
         assert!(
-            matches!(parse_url_public(bad), Err(HttpError::NotPublic(_))),
+            matches!(parse_url_public(bad), Err(HttpError::NotPublic { .. })),
             "{bad} must be refused"
         );
     }
@@ -288,24 +293,86 @@ fn addrs(list: &[&str]) -> Vec<std::net::SocketAddr> {
         .collect()
 }
 
+fn class_of(ip: &str) -> Option<AddressClass> {
+    ip.parse().ok().and_then(classify)
+}
+
+use AddressClass::{Computer, LinkLocal, Network};
+
 #[test]
-fn a_local_request_reaches_every_address_a_name_resolves_to() {
-    for ip in [
-        "100.110.97.44",
-        "127.0.0.1",
-        "10.0.0.5",
-        "192.168.2.11",
-        "169.254.169.254",
-        "fd7a:115c:a1e0::1",
-        "::1",
+fn every_non_public_address_has_one_class() {
+    for (ip, class) in [
+        ("100.110.97.44", Some(Network)),
+        ("10.0.0.5", Some(Network)),
+        ("192.168.2.11", Some(Network)),
+        ("224.0.0.1", Some(Network)),
+        ("fd7a:115c:a1e0::1", Some(Network)),
+        ("127.0.0.1", Some(Computer)),
+        ("0.0.0.0", Some(Computer)),
+        ("::1", Some(Computer)),
+        ("::", Some(Computer)),
+        ("::7f00:1", Some(Computer)),
+        ("::ffff:127.0.0.1", Some(Computer)),
+        ("64:ff9b::7f00:1", Some(Computer)),
+        ("169.254.169.254", Some(LinkLocal)),
+        ("fe80::1", Some(LinkLocal)),
+        ("::ffff:169.254.169.254", Some(LinkLocal)),
+        ("64:ff9b::a00:1", Some(Network)),
+        ("1.1.1.1", None),
+        ("2606:4700::1111", None),
+    ] {
+        assert_eq!(class_of(ip), class, "{ip}");
+    }
+}
+
+#[test]
+fn a_local_request_reaches_public_addresses_and_its_one_class() {
+    for (ip, class) in [
+        ("100.110.97.44", Network),
+        ("10.0.0.5", Network),
+        ("fd7a:115c:a1e0::1", Network),
+        ("127.0.0.1", Computer),
+        ("::1", Computer),
+        ("169.254.169.254", LinkLocal),
     ] {
         let found = addrs(&[ip]);
         assert_eq!(
-            admit("people.example.ts.net", found.clone(), true).ok(),
+            admit("host.test", found.clone(), Some(class)).ok(),
             Some(found),
-            "{ip} must be reachable with allowLocal"
+            "{ip} must be reachable as {class}"
         );
     }
+    assert_eq!(
+        admit("host.test", addrs(&["1.1.1.1"]), Some(Network)).ok(),
+        Some(addrs(&["1.1.1.1"]))
+    );
+}
+
+#[test]
+fn a_name_that_re_resolves_to_another_class_is_refused_with_the_class_found() {
+    // Asked about as the local network; the name now points at this computer, or at metadata.
+    for (ip, found) in [
+        ("127.0.0.1", "computer"),
+        ("::7f00:1", "computer"),
+        ("169.254.169.254", "link-local"),
+    ] {
+        let refused = admit("people.example.ts.net", addrs(&[ip]), Some(Network));
+        let message = refused.err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(
+            message.starts_with(&format!("not_public: {found}: people.example.ts.net (")),
+            "{ip}: {message}"
+        );
+    }
+    // A mixed answer keeps only what was allowed: never the loopback address beside it.
+    assert_eq!(
+        admit(
+            "mixed.test",
+            addrs(&["127.0.0.1", "10.0.0.1"]),
+            Some(Network)
+        )
+        .ok(),
+        Some(addrs(&["10.0.0.1"]))
+    );
 }
 
 #[test]
@@ -316,7 +383,7 @@ fn without_allow_local_a_name_resolving_locally_is_refused_with_its_sub_code() {
         "10.0.0.5",
         "fd7a:115c:a1e0::1",
     ] {
-        let refused = admit("people.example.ts.net", addrs(&[ip]), false);
+        let refused = admit("people.example.ts.net", addrs(&[ip]), None);
         assert!(
             refused
                 .as_ref()
@@ -324,33 +391,128 @@ fn without_allow_local_a_name_resolving_locally_is_refused_with_its_sub_code() {
             "{ip} must be refused: {refused:?}"
         );
     }
-    // A mixed answer keeps only the public addresses.
     assert_eq!(
-        admit("mixed.test", addrs(&["10.0.0.1", "1.1.1.1"]), false).ok(),
+        admit("mixed.test", addrs(&["10.0.0.1", "1.1.1.1"]), None).ok(),
         Some(addrs(&["1.1.1.1"]))
     );
 }
 
 #[test]
-fn a_local_request_may_name_a_literal_address() {
-    for url in [
-        "http://127.0.0.1:8080/",
-        "http://100.110.97.44/",
-        "http://[fd7a:115c:a1e0::1]/",
+fn a_local_request_may_name_a_literal_of_its_class_only() {
+    for (url, class) in [
+        ("http://127.0.0.1:8080/", Computer),
+        ("http://[::7f00:1]/", Computer),
+        ("http://127.0.0.1./", Computer),
+        ("http://100.110.97.44/", Network),
+        ("http://[fd7a:115c:a1e0::1]/", Network),
+        ("http://[64:ff9b::a00:1]/", Network),
+        ("http://169.254.169.254/", LinkLocal),
     ] {
-        assert!(parse_url(url, true).is_ok(), "{url} must be allowed");
+        assert!(parse_url(url, Some(class)).is_ok(), "{url} must be allowed");
         assert!(
-            matches!(parse_url(url, false), Err(HttpError::NotPublic(_))),
+            matches!(parse_url(url, None), Err(HttpError::NotPublic { .. })),
             "{url} must stay refused without allowLocal"
         );
+        let other = if class == Network { Computer } else { Network };
+        assert!(
+            matches!(parse_url(url, Some(other)), Err(HttpError::NotPublic { class: c, .. }) if c == class),
+            "{url} must be refused as {other}"
+        );
     }
-    // The other refusals do not loosen.
     assert!(matches!(
-        parse_url("http://user:pw@127.0.0.1/", true),
+        parse_url("http://user:pw@127.0.0.1/", Some(Computer)),
         Err(HttpError::BadUrl(_))
     ));
     assert!(matches!(
-        parse_url("file:///etc/passwd", true),
+        parse_url("file:///etc/passwd", Some(Computer)),
         Err(HttpError::BadUrl(_))
     ));
+}
+
+#[test]
+fn the_bridges_own_port_is_never_a_target() {
+    let none = BTreeMap::new();
+    for url in [
+        "http://127.0.0.1:42081/v1/health",
+        "http://localhost:42081/",
+        "http://[::1]:42081/",
+    ] {
+        let checked = parse_url(url, Some(Computer))
+            .and_then(|parsed| check_local_request(&parsed, Computer, &none, Some(42081)));
+        assert!(
+            matches!(checked, Err(HttpError::BadUrl(_))),
+            "{url} must be refused"
+        );
+    }
+    assert!(
+        parse_url("http://127.0.0.1:8080/", Some(Computer))
+            .and_then(|other| check_local_request(&other, Computer, &none, Some(42081)))
+            .is_ok()
+    );
+    // End to end through the service, before any connection is attempted.
+    let error = HttpService::with_bridge_port(42081).call(
+        "fetch",
+        json!({ "url": "http://127.0.0.1:42081/", "allowLocal": "computer" }),
+    );
+    assert_eq!(error.err().map(|e| e.code()), Some("bad_request"));
+}
+
+#[test]
+fn a_local_request_may_not_claim_an_origin_or_fetch_metadata() {
+    let check = |headers: &BTreeMap<String, String>| {
+        parse_url("http://10.0.0.5/", Some(Network))
+            .and_then(|url| check_local_request(&url, Network, headers, None))
+    };
+    for name in ["Origin", "origin", "Sec-Fetch-Site", "sec-fetch-mode"] {
+        let headers = BTreeMap::from([(name.to_owned(), "http://127.0.0.1".to_owned())]);
+        assert!(
+            matches!(check(&headers), Err(HttpError::BadHeader(_))),
+            "{name} must be refused"
+        );
+    }
+    let fine = BTreeMap::from([("X-Api-Key".to_owned(), "k".to_owned())]);
+    assert!(check(&fine).is_ok());
+}
+
+#[test]
+fn allow_local_is_a_class_name_and_nothing_else() {
+    let service = HttpService::new();
+    for value in [
+        json!(true),
+        json!("true"),
+        json!(1),
+        json!("loopback"),
+        json!(""),
+    ] {
+        let error = service.call(
+            "fetch",
+            json!({ "url": "http://127.0.0.1:9/", "allowLocal": value }),
+        );
+        assert_eq!(
+            error.err().map(|e| e.code()),
+            Some("bad_request"),
+            "{value} must be refused"
+        );
+    }
+}
+
+#[test]
+fn each_reach_has_its_own_connection_pool() {
+    let service = HttpService::new();
+    let reaches = [None, Some(Network), Some(Computer), Some(LinkLocal)];
+    let clients: Vec<*const reqwest::blocking::Client> = reaches
+        .iter()
+        .filter_map(|reach| service.client(*reach).ok())
+        .map(std::ptr::from_ref)
+        .collect();
+    assert_eq!(clients.len(), 4);
+    let distinct: std::collections::BTreeSet<usize> =
+        clients.iter().map(|client| client.addr()).collect();
+    assert_eq!(distinct.len(), 4, "two reaches share a client");
+    // And the same reach gets the same client back.
+    assert!(
+        service
+            .client(Some(Network))
+            .is_ok_and(|client| clients.get(1) == Some(&std::ptr::from_ref(client)))
+    );
 }
