@@ -27,7 +27,9 @@ pub(crate) struct Wiring {
     pub(crate) log_writer: Arc<dyn LogWriter>,
 }
 
-/// Build every service this bridge will offer. `pusher` is how they reach the page.
+/// Build every service this bridge will offer. `pusher` is how they reach the page;
+/// `bridge_port` is the port the bridge is actually bound to, which outbound refuses on this
+/// computer.
 ///
 /// # Errors
 ///
@@ -37,6 +39,7 @@ pub(crate) fn build_services(
     config: &Config,
     paths: &Paths,
     pusher: Arc<dyn Pusher>,
+    bridge_port: u16,
 ) -> Result<Wiring> {
     let log_writer = build_log_writer(config);
     let state =
@@ -65,9 +68,7 @@ pub(crate) fn build_services(
     registry.register(Arc::new(LogService::new(Arc::clone(&log_writer))) as Arc<dyn Service>);
     registry.register(Arc::new(StateService::new(state)) as Arc<dyn Service>);
     // Told the bridge's own port, so no `allowLocal` request can be pointed back at it.
-    registry.register(
-        Arc::new(HttpService::with_bridge_port(config.listen.port())) as Arc<dyn Service>,
-    );
+    registry.register(Arc::new(HttpService::with_bridge_port(bridge_port)) as Arc<dyn Service>);
     // Registered whether or not VRCNext's databases are there: a missing file is an answer the
     // page can act on, and hiding the service would make the whole capability undiscoverable on a
     // machine where VRCNext simply has not written one yet.

@@ -46,11 +46,23 @@ fn main() -> Result<()> {
     let broadcaster = BroadcastLogger::install(logger).context("failed to initialise logger")?;
 
     let token = token::load_or_create(&paths.token_file())?;
-    let wiring =
-        startup::build_services(&config, &paths, std::sync::Arc::new(broadcaster.clone()))?;
+    let pusher = std::sync::Arc::new(broadcaster.clone());
     if config.build_plugins {
+        // No socket is opened, so no request can reach the configured port.
+        let wiring = startup::build_services(&config, &paths, pusher, config.listen.port())?;
         return build_command(&wiring.services);
     }
+    // Bound before the services are built, so the outbound guard is told the port actually in
+    // use: with `--listen 127.0.0.1:0` the configured port is 0 and names nothing.
+    let listener = std::net::TcpListener::bind(config.listen)
+        .with_context(|| format!("failed to listen on {}", config.listen))?;
+    listener
+        .set_nonblocking(true)
+        .context("failed to make the listener non-blocking")?;
+    let bound = listener
+        .local_addr()
+        .context("failed to read the bound address")?;
+    let wiring = startup::build_services(&config, &paths, pusher, bound.port())?;
     startup::log_banner(&config, &paths, &wiring.services);
 
     // Services and sinks are synchronous and stay that way; the runtime hands each call to a
@@ -63,7 +75,7 @@ fn main() -> Result<()> {
         .build()
         .context("failed to start the runtime")?;
 
-    runtime.block_on(http::serve(&config, token, wiring, broadcaster))
+    runtime.block_on(http::serve(&config, listener, token, wiring, broadcaster))
 }
 
 /// `--build-plugins`: compile the bundle once and stop, without opening a socket.

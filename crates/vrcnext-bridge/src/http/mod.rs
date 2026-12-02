@@ -37,13 +37,14 @@ pub(crate) struct AppState {
     pub(crate) broadcaster: Broadcaster,
 }
 
-/// Bind and serve until `SIGINT`.
+/// Serve on `listener` (already bound, non-blocking) until `SIGINT`.
 ///
 /// # Errors
 ///
-/// Fails if the address cannot be bound, or the server stops on an error.
+/// Fails if the listener cannot be handed to the runtime, or the server stops on an error.
 pub(crate) async fn serve(
     config: &Config,
+    listener: std::net::TcpListener,
     token: String,
     wiring: Wiring,
     broadcaster: Broadcaster,
@@ -58,10 +59,12 @@ pub(crate) async fn serve(
 
     let app = router(config.dev, state, guard);
 
-    let listener = tokio::net::TcpListener::bind(config.listen)
-        .await
-        .with_context(|| format!("failed to listen on {}", config.listen))?;
-    log::info!("listening on http://{}", config.listen);
+    let listener = tokio::net::TcpListener::from_std(listener)
+        .context("failed to hand the listener to the runtime")?;
+    match listener.local_addr() {
+        Ok(addr) => log::info!("listening on http://{addr}"),
+        Err(_) => log::info!("listening on http://{}", config.listen),
+    }
 
     axum::serve(listener, app)
         .with_graceful_shutdown(async {
