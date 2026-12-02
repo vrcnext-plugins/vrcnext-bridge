@@ -11,16 +11,21 @@ use serde_json::{Value, json};
 use vrcnext_bridge_core::Service;
 
 use super::{
-    CREDENTIAL_HEADERS, HttpError, HttpService, MAX_HEADERS, MAX_REQUEST_BYTES,
+    CREDENTIAL_HEADERS, HttpError, HttpService, MAX_HEADERS, MAX_REQUEST_BYTES, admit,
     assert_no_credentials, check_header, is_public, outbound_headers, parse_method, parse_url,
     read_capped,
 };
 
+/// The URL check as every request without `allowLocal` sees it.
+fn parse_url_public(text: &str) -> Result<reqwest::Url, HttpError> {
+    parse_url(text, false)
+}
+
 #[test]
 fn only_http_and_https_are_addressable() {
-    assert!(parse_url("https://api.steampowered.com/x").is_ok());
-    assert!(parse_url("http://example.test/x").is_ok());
-    assert!(parse_url("https://93.184.216.34/").is_ok());
+    assert!(parse_url_public("https://api.steampowered.com/x").is_ok());
+    assert!(parse_url_public("http://example.test/x").is_ok());
+    assert!(parse_url_public("https://93.184.216.34/").is_ok());
     for bad in [
         "file:///etc/passwd",
         "ftp://example.test/x",
@@ -28,7 +33,7 @@ fn only_http_and_https_are_addressable() {
         "not a url",
     ] {
         assert!(
-            matches!(parse_url(bad), Err(HttpError::BadUrl(_))),
+            matches!(parse_url_public(bad), Err(HttpError::BadUrl(_))),
             "{bad} must be refused"
         );
     }
@@ -131,14 +136,14 @@ fn a_url_may_not_carry_credentials_of_its_own() {
         "https://user@api.example.com/x",
         "https://:token@api.example.com/x",
     ] {
-        let refused = parse_url(url);
+        let refused = parse_url_public(url);
         assert!(
             matches!(&refused, Err(HttpError::BadUrl(text)) if text.contains("credentials")),
             "{url} must be refused, got {refused:?}"
         );
     }
     assert!(
-        parse_url("https://api.example.com/x?key=abc").is_ok(),
+        parse_url_public("https://api.example.com/x?key=abc").is_ok(),
         "a key in the query is the API's own scheme"
     );
 }
@@ -259,7 +264,7 @@ fn non_public_addresses_are_refused_as_literals() {
         "http://[64:ff9b::a00:1]/",
     ] {
         assert!(
-            matches!(parse_url(bad), Err(HttpError::NotPublic(_))),
+            matches!(parse_url_public(bad), Err(HttpError::NotPublic(_))),
             "{bad} must be refused"
         );
     }
@@ -274,4 +279,78 @@ fn a_name_that_resolves_to_this_machine_is_refused() {
     let error = HttpService::new().call("fetch", json!({ "url": "http://localhost:9/" }));
     let message = error.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(message.contains("not a public address"), "{message}");
+}
+
+fn addrs(list: &[&str]) -> Vec<std::net::SocketAddr> {
+    list.iter()
+        .filter_map(|ip| ip.parse::<std::net::IpAddr>().ok())
+        .map(|ip| std::net::SocketAddr::new(ip, 0))
+        .collect()
+}
+
+#[test]
+fn a_local_request_reaches_every_address_a_name_resolves_to() {
+    for ip in [
+        "100.110.97.44",
+        "127.0.0.1",
+        "10.0.0.5",
+        "192.168.2.11",
+        "169.254.169.254",
+        "fd7a:115c:a1e0::1",
+        "::1",
+    ] {
+        let found = addrs(&[ip]);
+        assert_eq!(
+            admit("people.example.ts.net", found.clone(), true).ok(),
+            Some(found),
+            "{ip} must be reachable with allowLocal"
+        );
+    }
+}
+
+#[test]
+fn without_allow_local_a_name_resolving_locally_is_refused_with_its_sub_code() {
+    for ip in [
+        "100.110.97.44",
+        "127.0.0.1",
+        "10.0.0.5",
+        "fd7a:115c:a1e0::1",
+    ] {
+        let refused = admit("people.example.ts.net", addrs(&[ip]), false);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|error| error.to_string().starts_with("not_public: ")),
+            "{ip} must be refused: {refused:?}"
+        );
+    }
+    // A mixed answer keeps only the public addresses.
+    assert_eq!(
+        admit("mixed.test", addrs(&["10.0.0.1", "1.1.1.1"]), false).ok(),
+        Some(addrs(&["1.1.1.1"]))
+    );
+}
+
+#[test]
+fn a_local_request_may_name_a_literal_address() {
+    for url in [
+        "http://127.0.0.1:8080/",
+        "http://100.110.97.44/",
+        "http://[fd7a:115c:a1e0::1]/",
+    ] {
+        assert!(parse_url(url, true).is_ok(), "{url} must be allowed");
+        assert!(
+            matches!(parse_url(url, false), Err(HttpError::NotPublic(_))),
+            "{url} must stay refused without allowLocal"
+        );
+    }
+    // The other refusals do not loosen.
+    assert!(matches!(
+        parse_url("http://user:pw@127.0.0.1/", true),
+        Err(HttpError::BadUrl(_))
+    ));
+    assert!(matches!(
+        parse_url("file:///etc/passwd", true),
+        Err(HttpError::BadUrl(_))
+    ));
 }

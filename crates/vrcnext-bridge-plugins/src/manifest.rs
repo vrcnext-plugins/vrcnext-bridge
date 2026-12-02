@@ -19,6 +19,7 @@ pub const PERMISSIONS: &[&str] = &[
     "host:actions",
     "host:intercept",
     "network",
+    "network:local",
     "notifications",
     "native",
     "osc",

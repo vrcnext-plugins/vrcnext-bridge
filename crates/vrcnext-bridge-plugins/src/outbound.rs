@@ -10,6 +10,14 @@
 //! other non-public ranges are refused, both as literals in the URL and as what a name resolves
 //! to.
 //!
+//! Unless the request says `allowLocal: true`. The host sets that for a plugin holding the
+//! `network:local` permission — granted by the user at a high-risk warning — and only after
+//! asking about that host in words that say it is on this computer or its network. Then every
+//! address is reachable, loopback included. The bridge cannot check that grant itself: it knows
+//! the paired page, not which plugin inside it is asking, so the flag is the host's word. That is
+//! the same trust it already extends to the page for every other service; what the flag adds is
+//! that the default stays closed and opening it is an explicit, visible field.
+//!
 //! That is deliberately more reach than the page has, and it is why the host asks the user about
 //! the concrete host before every first request to it. This service does not decide who may call
 //! it: by the time a call arrives the page has already been told yes. What it does own is the
@@ -104,7 +112,10 @@ pub enum HttpError {
     /// The host is, or resolves only to, an address that is not on the public internet:
     /// loopback, a private or link-local network, or another range that names this machine or
     /// its neighbours rather than a server somewhere else.
-    #[error("{0} is not a public address")]
+    ///
+    /// The message starts with the stable sub-code `not_public`, which is how the host tells this
+    /// refusal from any other and asks the user about a local address.
+    #[error("not_public: {0} is not a public address")]
     NotPublic(String),
     /// The request did not complete.
     #[error("{0}")]
@@ -133,6 +144,9 @@ struct Request {
     body: Option<String>,
     #[serde(default)]
     timeout_ms: Option<u64>,
+    /// Reach addresses that are not public. Set by the host for a plugin granted `network:local`.
+    #[serde(default)]
+    allow_local: bool,
 }
 
 /// Methods this service makes. Anything else is refused rather than forwarded blindly.
@@ -143,9 +157,15 @@ const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"];
 /// The client is built on first use and then reused, so connections and the TLS session cache
 /// are shared across calls. Building it needs a thread of its own, which is why it is not made
 /// at startup: a bridge nobody asks for a request never pays for one.
+///
+/// There are two clients, differing only in their resolver: one hands on public addresses alone,
+/// the other — used for `allowLocal` requests — every address. Two clients rather than one with
+/// a switch, so the choice is made once per request and a pooled connection opened for a local
+/// request can never be reused by a public-only one.
 #[derive(Debug, Default)]
 pub struct HttpService {
     client: OnceLock<Result<reqwest::blocking::Client, String>>,
+    local_client: OnceLock<Result<reqwest::blocking::Client, String>>,
 }
 
 impl HttpService {
@@ -154,40 +174,46 @@ impl HttpService {
     pub const fn new() -> Self {
         Self {
             client: OnceLock::new(),
+            local_client: OnceLock::new(),
         }
     }
 
-    fn client(&self) -> Result<&reqwest::blocking::Client, HttpError> {
-        self.client
-            .get_or_init(|| {
-                reqwest::blocking::Client::builder()
-                    // Identifies the bridge to the far end, so an operator seeing this traffic can
-                    // tell what made it. The plugin may not override it.
-                    .user_agent(concat!("vrcnext-bridge/", env!("CARGO_PKG_VERSION")))
-                    // A redirect is handed back as it came. Following it would send the request
-                    // to a host the user never approved, so the plugin sees the 3xx and its
-                    // `location` header, and asks again — through the host's prompt — if it wants.
-                    .redirect(reqwest::redirect::Policy::none())
-                    // Every name is resolved here and only public addresses are handed on, so a
-                    // name that resolves — or later re-resolves — to this machine or its network
-                    // is never connected to.
-                    .dns_resolver(Arc::new(PublicResolver))
-                    // A proxy would be the one resolving the target, out of this check's sight.
-                    .no_proxy()
-                    // There is no cookie store to turn off, and that is the point: reqwest's
-                    // `cookies` feature is deliberately not enabled (see the workspace manifest),
-                    // so a `Set-Cookie` from one host cannot be replayed to the next request.
-                    .build()
-                    .map_err(|error| error.to_string())
-            })
-            .as_ref()
-            .map_err(|error| HttpError::Failed(error.clone()))
+    fn client(&self, allow_local: bool) -> Result<&reqwest::blocking::Client, HttpError> {
+        let cell = if allow_local {
+            &self.local_client
+        } else {
+            &self.client
+        };
+        cell.get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                // Identifies the bridge to the far end, so an operator seeing this traffic can
+                // tell what made it. The plugin may not override it.
+                .user_agent(concat!("vrcnext-bridge/", env!("CARGO_PKG_VERSION")))
+                // A redirect is handed back as it came. Following it would send the request
+                // to a host the user never approved, so the plugin sees the 3xx and its
+                // `location` header, and asks again — through the host's prompt — if it wants.
+                .redirect(reqwest::redirect::Policy::none())
+                // Every name is resolved here and only public addresses are handed on, so a
+                // name that resolves — or later re-resolves — to this machine or its network
+                // is never connected to.
+                // `allowLocal` requests are the exception, and get a client of their own.
+                .dns_resolver(Arc::new(PublicResolver { allow_local }))
+                // A proxy would be the one resolving the target, out of this check's sight.
+                .no_proxy()
+                // There is no cookie store to turn off, and that is the point: reqwest's
+                // `cookies` feature is deliberately not enabled (see the workspace manifest),
+                // so a `Set-Cookie` from one host cannot be replayed to the next request.
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| HttpError::Failed(error.clone()))
     }
 
     fn fetch(&self, params: Value) -> Result<Value, HttpError> {
         let request: Request =
             serde_json::from_value(params).map_err(|error| HttpError::BadUrl(error.to_string()))?;
-        let url = parse_url(&request.url)?;
+        let url = parse_url(&request.url, request.allow_local)?;
         let method = parse_method(request.method.as_deref())?;
         let body = request.body.unwrap_or_default();
         if body.len() > MAX_REQUEST_BYTES {
@@ -201,7 +227,7 @@ impl HttpService {
         );
 
         let mut builder = self
-            .client()?
+            .client(request.allow_local)?
             .request(method, url)
             .timeout(timeout)
             .headers(outbound_headers(&request.headers)?);
@@ -216,7 +242,7 @@ impl HttpService {
         let outgoing = builder.build().map_err(|error| send_error(&error))?;
         assert_no_credentials(outgoing.headers())?;
         let response = self
-            .client()?
+            .client(request.allow_local)?
             .execute(outgoing)
             .map_err(|error| send_error(&error))?;
         read_response(response)
@@ -224,7 +250,9 @@ impl HttpService {
 }
 
 /// `http(s)` only, and absolute. Anything else never reaches the client.
-pub(crate) fn parse_url(text: &str) -> Result<reqwest::Url, HttpError> {
+///
+/// An address literal that is not public is refused unless `allow_local` is set.
+pub(crate) fn parse_url(text: &str, allow_local: bool) -> Result<reqwest::Url, HttpError> {
     let url = reqwest::Url::parse(text).map_err(|error| HttpError::BadUrl(error.to_string()))?;
     match url.scheme() {
         "http" | "https" => {}
@@ -247,7 +275,7 @@ pub(crate) fn parse_url(text: &str) -> Result<reqwest::Url, HttpError> {
         .trim_end_matches(']')
         .parse::<IpAddr>()
         .ok();
-    if let Some(ip) = literal.filter(|ip| !is_public(*ip)) {
+    if let Some(ip) = literal.filter(|ip| !allow_local && !is_public(*ip)) {
         return Err(HttpError::NotPublic(ip.to_string()));
     }
     Ok(url)
@@ -301,32 +329,55 @@ fn is_public_v4(ip: Ipv4Addr) -> bool {
 ///
 /// Doing it at resolution rather than once up front is what defeats DNS rebinding — there is no
 /// second lookup between the check and the connect for a name to change its answer in.
-struct PublicResolver;
+///
+/// With `allow_local` it hands on every address, for a request the host marked `allowLocal`.
+struct PublicResolver {
+    allow_local: bool,
+}
 
 impl reqwest::dns::Resolve for PublicResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
+        let allow_local = self.allow_local;
         Box::pin(async move {
             let lookup = host.clone();
             let found: Vec<SocketAddr> =
                 tokio::task::spawn_blocking(move || (lookup.as_str(), 0).to_socket_addrs())
                     .await??
                     .collect();
-            let public: Vec<SocketAddr> = found
-                .iter()
-                .copied()
-                .filter(|addr| is_public(addr.ip()))
-                .collect();
-            if public.is_empty() {
-                let shown = found
-                    .first()
-                    .map_or_else(|| host.clone(), |addr| format!("{host} ({})", addr.ip()));
-                return Err(Box::new(HttpError::NotPublic(shown)) as Box<_>);
+            // Returned rather than `?`-converted: `?` would box the box, and `send_error` could no
+            // longer find the `HttpError` inside to report it as `not_public`.
+            match admit(&host, found, allow_local) {
+                Ok(admitted) => {
+                    let addrs: reqwest::dns::Addrs = Box::new(admitted.into_iter());
+                    Ok(addrs)
+                }
+                Err(refused) => Err(Box::new(refused) as Box<_>),
             }
-            let addrs: reqwest::dns::Addrs = Box::new(public.into_iter());
-            Ok(addrs)
         })
     }
+}
+
+/// The addresses `host` resolved to that a request may connect to, or why none may.
+///
+/// Public addresses always; every address when `allow_local` is set. Kept apart from the
+/// resolver so it can be checked with addresses handed in, without a lookup.
+pub(crate) fn admit(
+    host: &str,
+    found: Vec<SocketAddr>,
+    allow_local: bool,
+) -> Result<Vec<SocketAddr>, HttpError> {
+    let shown = found
+        .first()
+        .map_or_else(|| host.to_owned(), |addr| format!("{host} ({})", addr.ip()));
+    let admitted: Vec<SocketAddr> = found
+        .into_iter()
+        .filter(|addr| allow_local || is_public(addr.ip()))
+        .collect();
+    if admitted.is_empty() {
+        return Err(HttpError::NotPublic(shown));
+    }
+    Ok(admitted)
 }
 
 /// A failed send, with a refusal from [`PublicResolver`] brought back to its own variant.
@@ -501,7 +552,7 @@ impl Service for HttpService {
             // the page cannot, and it is why the non-public ranges are refused.
             "refusedHeaders": CREDENTIAL_HEADERS,
             "credentials": "a request may not carry Authorization, Proxy-Authorization, Cookie or Set-Cookie, and a URL may not carry userinfo; there is no cookie jar. Use the scheme the API names, such as a query parameter or X-Api-Key",
-            "reach": "public internet hosts, not limited to hosts that allow cross-origin reads; loopback, private, link-local, CGNAT, multicast and other non-public addresses are refused, by name or by literal",
+            "reach": "public internet hosts, not limited to hosts that allow cross-origin reads; loopback, private, link-local, CGNAT, multicast and other non-public addresses are refused, by name or by literal (error not_public), unless the request sets allowLocal, which the host does only for a plugin granted network:local",
         })
     }
 
