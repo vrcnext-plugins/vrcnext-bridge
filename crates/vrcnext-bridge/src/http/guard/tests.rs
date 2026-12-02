@@ -151,14 +151,54 @@ fn loopback_and_foreign_origins_are_unchanged_on_the_socket() {
         ("upgrade", "websocket"),
     ]);
     let foreign = headers(&[("origin", "https://evil.example"), ("upgrade", "websocket")]);
-    let file = headers(&[("origin", "file://"), ("upgrade", "websocket")]);
     assert!(g.check_origin(&Method::GET, "/v1/ws", &loopback).is_ok());
     assert!(
         g.check_origin(&Method::GET, "/v1/health", &loopback)
             .is_ok()
     );
     assert!(g.check_origin(&Method::GET, "/v1/ws", &foreign).is_err());
-    assert!(g.check_origin(&Method::GET, "/v1/ws", &file).is_err());
+}
+
+#[test]
+fn a_file_origin_reaches_only_the_socket_upgrade() {
+    use axum::http::Method;
+    let g = guard();
+    let file = headers(&[("origin", "file://")]);
+    let upgrade = headers(&[("origin", "file://"), ("upgrade", "websocket")]);
+
+    assert_eq!(g.caller(&file), Caller::Opaque);
+    assert!(g.check_origin(&Method::GET, "/v1/ws", &upgrade).is_ok());
+    for (method, path, hdrs) in [
+        (Method::GET, "/v1/health", &file),
+        (Method::GET, "/v1/health", &upgrade),
+        (Method::OPTIONS, "/v1/ws", &upgrade),
+        (Method::OPTIONS, "/v1/health", &file),
+        (Method::POST, "/v1/plugins/build", &file),
+        (Method::GET, "/v1/describe", &file),
+        (Method::GET, "/v1/ws", &file),
+    ] {
+        assert!(
+            g.check_origin(&method, path, hdrs).is_err(),
+            "{method} {path} should refuse Origin: file://"
+        );
+    }
+    assert_eq!(g.allowed_origin(&upgrade), None);
+}
+
+#[test]
+fn only_the_exact_file_origin_is_opaque() {
+    use axum::http::Method;
+    let g = guard();
+    for origin in [
+        "file://x", "FILE://", "file:///", "File://", "file:// ", "nulll", "NULL",
+    ] {
+        let upgrade = headers(&[("origin", origin), ("upgrade", "websocket")]);
+        assert_eq!(g.caller(&upgrade), Caller::Untrusted, "{origin}");
+        assert!(
+            g.check_origin(&Method::GET, "/v1/ws", &upgrade).is_err(),
+            "{origin} should be refused"
+        );
+    }
 }
 
 #[test]

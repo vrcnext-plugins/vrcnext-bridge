@@ -40,9 +40,11 @@
 //!
 //! # `Origin: null`: the socket only, and only with the token
 //!
-//! VRCNext on Windows loads its page from `file://`, and a browser sends `Origin: null` for such a
-//! page. So does every sandboxed iframe, `data:` URL and opaque redirect on any site, so `null`
-//! cannot simply join the allow-list: it names no one. It is therefore admitted in exactly one
+//! VRCNext on Windows loads its page from `file://`. Its `fetch` requests send `Origin: null`,
+//! while Chromium (`WebView2`) sends `Origin: file://` on the WebSocket handshake from the same
+//! page; both are treated alike, matched exactly (`file://x`, `FILE://` or `file:///` are
+//! foreign). `null` is also sent by every sandboxed iframe, `data:` URL and opaque redirect on any site, so `null`
+//! cannot simply join the allow-list: it names no one, and `file://` names every local file. It is therefore admitted in exactly one
 //! place, the `/v1/ws` upgrade, where nothing happens until the first frame presents the pairing
 //! token. Everything else refuses it as before: the health probe (whose answer it could not read
 //! anyway, since no `Access-Control-Allow-Origin` is ever sent for `null`), every preflight, and
@@ -212,8 +214,17 @@ pub(crate) struct Guard {
 /// The one route an `Origin: null` caller may reach.
 pub(crate) const SOCKET_PATH: &str = "/v1/ws";
 
-/// The `Origin` a browser sends for a `file://` page and every opaque context.
-const NULL_ORIGIN: &str = "null";
+/// The `Origin` a browser sends for a `file://` page's fetches and every opaque context.
+pub(crate) const NULL_ORIGIN: &str = "null";
+
+/// The `Origin` Chromium sends on the WebSocket handshake from a `file://` page.
+pub(crate) const FILE_ORIGIN: &str = "file://";
+
+/// Whether `origin` is one of the exact opaque values admitted only on the socket upgrade.
+#[must_use]
+pub(crate) fn is_opaque_origin(origin: &str) -> bool {
+    origin == NULL_ORIGIN || origin == FILE_ORIGIN
+}
 
 impl Guard {
     /// Build the guard from configuration and the pairing token.
@@ -244,7 +255,7 @@ impl Guard {
     pub(crate) fn caller(&self, headers: &HeaderMap) -> Caller {
         match header(headers, header::ORIGIN) {
             Some(origin) if self.origins.allows(origin) => Caller::Trusted,
-            Some(NULL_ORIGIN) => Caller::Opaque,
+            Some(origin) if is_opaque_origin(origin) => Caller::Opaque,
             Some(_) => Caller::Untrusted,
             // No Origin. A native client sends no fetch metadata either; a browser always does,
             // and "none" means the user typed the URL, which is not another site acting.
@@ -298,7 +309,7 @@ impl Guard {
 
     /// Check the origin. Applies to preflights as well as real requests.
     ///
-    /// `Origin: null` passes only as a `GET` WebSocket upgrade of [`SOCKET_PATH`]; see the module
+    /// `Origin: null` and `Origin: file://` pass only as a `GET` WebSocket upgrade of [`SOCKET_PATH`]; see the module
     /// documentation for why nowhere else.
     ///
     /// # Errors
@@ -311,7 +322,7 @@ impl Guard {
         headers: &HeaderMap,
     ) -> Result<(), Refusal> {
         if let Some(origin) = header(headers, header::ORIGIN) {
-            let socket_upgrade = origin == NULL_ORIGIN
+            let socket_upgrade = is_opaque_origin(origin)
                 && method == Method::GET
                 && path == SOCKET_PATH
                 && header(headers, header::UPGRADE)

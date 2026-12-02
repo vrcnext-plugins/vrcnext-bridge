@@ -160,6 +160,15 @@ async fn null_origin_hello(
     addr: std::net::SocketAddr,
     token: &str,
 ) -> tokio_tungstenite::tungstenite::Message {
+    opaque_origin_hello(addr, "null", token).await
+}
+
+/// Open `/v1/ws` with `origin`, present `token`, and return the first frame answered.
+async fn opaque_origin_hello(
+    addr: std::net::SocketAddr,
+    origin: &str,
+    token: &str,
+) -> tokio_tungstenite::tungstenite::Message {
     use futures_util::{SinkExt as _, StreamExt as _};
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
 
@@ -168,10 +177,10 @@ async fn null_origin_hello(
         .expect("request");
     request
         .headers_mut()
-        .insert("origin", "null".parse().expect("header"));
+        .insert("origin", origin.parse().expect("header"));
     let (mut socket, _) = tokio_tungstenite::connect_async(request)
         .await
-        .expect("a null origin may open the socket");
+        .expect("an opaque origin may open the socket");
     let hello = serde_json::json!({"type": "hello", "token": token, "client": "test"});
     socket
         .send(Message::Text(hello.to_string().into()))
@@ -201,46 +210,86 @@ async fn a_null_origin_with_a_wrong_token_is_closed() {
 }
 
 #[tokio::test]
-async fn a_null_origin_is_refused_on_every_unauthenticated_route() {
-    for (method, path) in [
-        ("GET", "/v1/health"),
-        ("OPTIONS", "/v1/health"),
-        ("OPTIONS", "/v1/ws"),
-        ("GET", "/v1/ws"),
-    ] {
-        let response = app(false)
+async fn a_file_origin_pairs_over_the_socket_with_the_token() {
+    use tokio_tungstenite::tungstenite::Message;
+    let addr = serve().await;
+    let reply = opaque_origin_hello(addr, "file://", TOKEN).await;
+    let text = reply.into_text().expect("text");
+    assert!(text.as_str().contains("\"type\":\"welcome\""), "{text}");
+
+    let reply = opaque_origin_hello(addr, "file://", "not-the-token").await;
+    let Message::Close(Some(frame)) = reply else {
+        panic!("expected a close, got {reply:?}");
+    };
+    assert_eq!(u16::from(frame.code), 1008);
+    assert_eq!(frame.reason.as_str(), "unauthorized");
+}
+
+#[tokio::test]
+async fn file_origin_variants_cannot_open_the_socket() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let addr = serve().await;
+    for origin in ["file://x", "FILE://", "file:///"] {
+        let mut request = format!("ws://{addr}/v1/ws")
+            .into_client_request()
+            .expect("request");
+        request
+            .headers_mut()
+            .insert("origin", origin.parse().expect("header"));
+        assert!(
+            tokio_tungstenite::connect_async(request).await.is_err(),
+            "{origin} should be refused"
+        );
+    }
+}
+
+#[tokio::test]
+async fn opaque_origins_are_refused_on_every_unauthenticated_route() {
+    for origin in ["null", "file://"] {
+        for (method, path) in [
+            ("GET", "/v1/health"),
+            ("OPTIONS", "/v1/health"),
+            ("OPTIONS", "/v1/ws"),
+            ("GET", "/v1/ws"),
+        ] {
+            let response = app(false)
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri(path)
+                        .header("origin", origin)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "{origin} {method} {path}"
+            );
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin"),
+                "{method} {path}"
+            );
+        }
+        // The REST surface too, even with the token: a page with an opaque origin gets the socket
+        // and nothing else.
+        let response = app(true)
             .oneshot(
                 Request::builder()
-                    .method(method)
-                    .uri(path)
-                    .header("origin", "null")
-                    .body(Body::empty())
+                    .method("POST")
+                    .uri("/v1/plugins/list")
+                    .header("origin", origin)
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
                     .expect("request"),
             )
             .await
             .expect("response");
-        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
-        assert!(
-            !response
-                .headers()
-                .contains_key("access-control-allow-origin"),
-            "{method} {path}"
-        );
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origin}");
     }
-    // The REST surface too, even with the token: a page with an opaque origin gets the socket
-    // and nothing else.
-    let response = app(true)
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/plugins/list")
-                .header("origin", "null")
-                .header("authorization", format!("Bearer {TOKEN}"))
-                .header("content-type", "application/json")
-                .body(Body::from("{}"))
-                .expect("request"),
-        )
-        .await
-        .expect("response");
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
