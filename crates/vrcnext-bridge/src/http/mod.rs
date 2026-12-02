@@ -85,7 +85,7 @@ pub(crate) async fn serve(
 fn router(dev: bool, state: Arc<AppState>, guard: Arc<Guard>) -> Router {
     let mut app = Router::new()
         .route("/v1/health", get(health))
-        .route("/v1/ws", get(ws::upgrade));
+        .route(guard::SOCKET_PATH, get(ws::upgrade));
     if dev {
         app = app
             .route("/v1/describe", get(describe))

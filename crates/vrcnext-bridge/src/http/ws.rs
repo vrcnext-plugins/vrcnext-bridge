@@ -8,7 +8,9 @@
 //! # Admission
 //!
 //! The [`super::guard`] middleware has already run by the time the upgrade reaches this module,
-//! so an origin that is not allow-listed never gets here. The pairing token cannot travel in a
+//! so an origin that is not allow-listed never gets here — except `Origin: null` (VRCNext's
+//! `file://` page on Windows), which is admitted to this route alone and must then pass the same
+//! hello as everyone else. The pairing token cannot travel in a
 //! header — a browser sets none on an upgrade — so it comes in the first frame instead: the
 //! socket is locked until a valid `hello` arrives, and closed with 1008 if the first frame is
 //! anything else or nothing arrives within [`HELLO_DEADLINE`]. See
@@ -26,6 +28,7 @@ use std::time::Duration;
 
 use axum::extract::State;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
+use axum::http::HeaderMap;
 use axum::response::Response;
 use tokio::sync::{broadcast, mpsc};
 use vrcnext_bridge_core::RateLimiter;
@@ -36,6 +39,7 @@ use vrcnext_bridge_core::handshake::{
 use vrcnext_bridge_core::logs::{LogRecordIn, LogWriteRequest, LogWriter};
 
 use super::AppState;
+use super::guard::Caller;
 use crate::broadcast::Outbound;
 
 /// How long a fresh socket has to send its `hello`.
@@ -55,9 +59,17 @@ const LOG_FRAME_BURST: u32 = 400;
 const RESPONSE_QUEUE: usize = 64;
 
 /// Upgrade and hand the socket to [`session`].
-pub(crate) async fn upgrade(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
+///
+/// The caller class is taken here so that a refused hello is charged to the bucket the upgrade
+/// was: an `Origin: null` peer guessing tokens pays from its own.
+pub(crate) async fn upgrade(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let caller = state.guard.caller(&headers);
     ws.max_message_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| session(socket, state))
+        .on_upgrade(move |socket| session(socket, state, caller))
 }
 
 /// Everything one connection needs, so the frame handlers have one parameter.
@@ -69,12 +81,12 @@ struct Session {
     written: u64,
 }
 
-async fn session(mut socket: WebSocket, state: Arc<AppState>) {
+async fn session(mut socket: WebSocket, state: Arc<AppState>, caller: Caller) {
     let accepted = match handshake(&mut socket, &state).await {
         Ok(accepted) => accepted,
         Err(refusal) => {
             // Charged before the close so that a peer looping on reconnects pays per attempt.
-            state.guard.penalise();
+            state.guard.penalise(caller);
             log::warn!("socket refused: {}", refusal.close_reason());
             let close = Message::Close(Some(CloseFrame {
                 code: CLOSE_POLICY_VIOLATION,

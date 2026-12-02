@@ -37,6 +37,17 @@
 //! answered 403 before a single frame is read. The pairing token is then presented in the first
 //! frame — see [`vrcnext_bridge_core::handshake`] — because a browser cannot set headers on an
 //! upgrade.
+//!
+//! # `Origin: null`: the socket only, and only with the token
+//!
+//! VRCNext on Windows loads its page from `file://`, and a browser sends `Origin: null` for such a
+//! page. So does every sandboxed iframe, `data:` URL and opaque redirect on any site, so `null`
+//! cannot simply join the allow-list: it names no one. It is therefore admitted in exactly one
+//! place, the `/v1/ws` upgrade, where nothing happens until the first frame presents the pairing
+//! token. Everything else refuses it as before: the health probe (whose answer it could not read
+//! anyway, since no `Access-Control-Allow-Origin` is ever sent for `null`), every preflight, and
+//! the REST surface. A `null` peer that guesses tokens draws from its own rate-limit bucket
+//! ([`Caller::Opaque`]), so it neither speeds up by reconnecting nor slows the loopback page.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -174,6 +185,11 @@ pub(crate) enum Caller {
     /// refused), or a request a browser sent without an `Origin` — an `<img>` or `<link>` pointed
     /// at the bridge from some other site, which carries `Sec-Fetch-Site` but no `Origin`.
     Untrusted,
+    /// `Origin: null`: VRCNext's `file://` page on Windows, or any sandboxed or opaque context on
+    /// any site. Admitted to the socket upgrade only, where the token decides; charged to a bucket
+    /// of its own, so guessing from such a context neither drains the loopback page's bucket nor
+    /// is free.
+    Opaque,
 }
 
 /// Everything checked before a request reaches a service.
@@ -190,7 +206,14 @@ pub(crate) struct Guard {
     burst: u32,
     limiter: RateLimiter,
     untrusted: RateLimiter,
+    opaque: RateLimiter,
 }
+
+/// The one route an `Origin: null` caller may reach.
+pub(crate) const SOCKET_PATH: &str = "/v1/ws";
+
+/// The `Origin` a browser sends for a `file://` page and every opaque context.
+const NULL_ORIGIN: &str = "null";
 
 impl Guard {
     /// Build the guard from configuration and the pairing token.
@@ -203,6 +226,7 @@ impl Guard {
             burst: config.burst,
             limiter: RateLimiter::new(config.rate, config.burst),
             untrusted: RateLimiter::new(config.rate, config.burst),
+            opaque: RateLimiter::new(config.rate, config.burst),
         }
     }
 
@@ -220,6 +244,7 @@ impl Guard {
     pub(crate) fn caller(&self, headers: &HeaderMap) -> Caller {
         match header(headers, header::ORIGIN) {
             Some(origin) if self.origins.allows(origin) => Caller::Trusted,
+            Some(NULL_ORIGIN) => Caller::Opaque,
             Some(_) => Caller::Untrusted,
             // No Origin. A native client sends no fetch metadata either; a browser always does,
             // and "none" means the user typed the URL, which is not another site acting.
@@ -239,9 +264,18 @@ impl Guard {
     /// Charge one rate-limit token without asking whether one was available.
     ///
     /// A failed `hello` costs the peer as much as a request would: guessing tokens must not be
-    /// free, and the bucket is the only thing on this path that slows a guesser down.
-    pub(crate) fn penalise(&self) {
-        let _ = self.limiter.try_acquire();
+    /// free, and the bucket is the only thing on this path that slows a guesser down. Charged to
+    /// the bucket the socket's upgrade was, so a `null`-origin guesser pays from its own.
+    pub(crate) fn penalise(&self, caller: Caller) {
+        let _ = self.bucket(caller).try_acquire();
+    }
+
+    fn bucket(&self, caller: Caller) -> &RateLimiter {
+        match caller {
+            Caller::Trusted => &self.limiter,
+            Caller::Untrusted => &self.untrusted,
+            Caller::Opaque => &self.opaque,
+        }
     }
 
     /// Take a rate-limit token.
@@ -254,10 +288,7 @@ impl Guard {
     ///
     /// [`Refusal::RateLimited`] when the bucket is empty.
     pub(crate) fn check_rate(&self, caller: Caller) -> Result<(), Refusal> {
-        let limiter = match caller {
-            Caller::Trusted => &self.limiter,
-            Caller::Untrusted => &self.untrusted,
-        };
+        let limiter = self.bucket(caller);
         if limiter.try_acquire() {
             Ok(())
         } else {
@@ -267,12 +298,25 @@ impl Guard {
 
     /// Check the origin. Applies to preflights as well as real requests.
     ///
+    /// `Origin: null` passes only as a `GET` WebSocket upgrade of [`SOCKET_PATH`]; see the module
+    /// documentation for why nowhere else.
+    ///
     /// # Errors
     ///
     /// [`Refusal::ForbiddenOrigin`] if an `Origin` is present and not allow-listed.
-    pub(crate) fn check_origin(&self, headers: &HeaderMap) -> Result<(), Refusal> {
+    pub(crate) fn check_origin(
+        &self,
+        method: &Method,
+        path: &str,
+        headers: &HeaderMap,
+    ) -> Result<(), Refusal> {
         if let Some(origin) = header(headers, header::ORIGIN) {
-            if !self.origins.allows(origin) {
+            let socket_upgrade = origin == NULL_ORIGIN
+                && method == Method::GET
+                && path == SOCKET_PATH
+                && header(headers, header::UPGRADE)
+                    .is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+            if !socket_upgrade && !self.origins.allows(origin) {
                 log::warn!("refused request from origin {}", origin.escape_debug());
                 return Err(Refusal::ForbiddenOrigin);
             }
@@ -353,10 +397,9 @@ pub(crate) async fn middleware(
     let cors = cors_headers(guard.allowed_origin(request.headers()));
 
     let caller = guard.caller(request.headers());
-    let mut response = match guard
-        .check_rate(caller)
-        .and_then(|()| guard.check_origin(request.headers()))
-    {
+    let mut response = match guard.check_rate(caller).and_then(|()| {
+        guard.check_origin(request.method(), request.uri().path(), request.headers())
+    }) {
         Err(refusal) => refuse(&refusal),
         // The preflight. Answering it is what lets the browser send the real request; refusing
         // it, for an origin that is not allow-listed, is what stops a random page reaching us.

@@ -112,3 +112,64 @@ fn honours_explicitly_allowed_origins_exactly() {
     assert!(policy().allows("https://vrcnext.example"));
     assert!(!policy().allows("https://vrcnext.example.evil.com"));
 }
+
+#[test]
+fn a_null_origin_reaches_only_the_socket_upgrade() {
+    use axum::http::Method;
+    let g = guard();
+    let null = headers(&[("origin", "null")]);
+    let upgrade = headers(&[("origin", "null"), ("upgrade", "websocket")]);
+
+    assert_eq!(g.caller(&null), Caller::Opaque);
+    // The socket upgrade, where the hello's token decides.
+    assert!(g.check_origin(&Method::GET, "/v1/ws", &upgrade).is_ok());
+    // Nowhere else: not the probe, not a preflight, not the REST surface, not a plain GET.
+    for (method, path, hdrs) in [
+        (Method::GET, "/v1/health", &null),
+        (Method::GET, "/v1/health", &upgrade),
+        (Method::OPTIONS, "/v1/ws", &upgrade),
+        (Method::OPTIONS, "/v1/health", &null),
+        (Method::POST, "/v1/plugins/build", &null),
+        (Method::GET, "/v1/describe", &null),
+        (Method::GET, "/v1/ws", &null),
+    ] {
+        assert!(
+            g.check_origin(&method, path, hdrs).is_err(),
+            "{method} {path} should refuse Origin: null"
+        );
+    }
+    // And `null` never earns a CORS answer.
+    assert_eq!(g.allowed_origin(&upgrade), None);
+}
+
+#[test]
+fn loopback_and_foreign_origins_are_unchanged_on_the_socket() {
+    use axum::http::Method;
+    let g = guard();
+    let loopback = headers(&[
+        ("origin", "http://127.0.0.1:9000"),
+        ("upgrade", "websocket"),
+    ]);
+    let foreign = headers(&[("origin", "https://evil.example"), ("upgrade", "websocket")]);
+    let file = headers(&[("origin", "file://"), ("upgrade", "websocket")]);
+    assert!(g.check_origin(&Method::GET, "/v1/ws", &loopback).is_ok());
+    assert!(
+        g.check_origin(&Method::GET, "/v1/health", &loopback)
+            .is_ok()
+    );
+    assert!(g.check_origin(&Method::GET, "/v1/ws", &foreign).is_err());
+    assert!(g.check_origin(&Method::GET, "/v1/ws", &file).is_err());
+}
+
+#[test]
+fn null_origin_guessing_draws_from_its_own_bucket() {
+    let g = guard();
+    // Burst 3: a null-origin peer spends its bucket on refused hellos...
+    for _ in 0..3 {
+        g.penalise(Caller::Opaque);
+    }
+    assert!(g.check_rate(Caller::Opaque).is_err());
+    // ...and neither the loopback page nor other sites are slowed by it.
+    assert!(g.check_rate(Caller::Trusted).is_ok());
+    assert!(g.check_rate(Caller::Untrusted).is_ok());
+}

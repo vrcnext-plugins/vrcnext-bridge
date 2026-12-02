@@ -143,3 +143,104 @@ async fn the_probe_names_no_services_without_a_token() {
         "{body}"
     );
 }
+
+/// Serve the default router on an ephemeral loopback port; the address to reach it at.
+async fn serve() -> std::net::SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move { axum::serve(listener, app(false)).await });
+    addr
+}
+
+/// Open `/v1/ws` as VRCNext's `file://` page does, with `Origin: null`, present `token`, and
+/// return the first frame the bridge answers with.
+async fn null_origin_hello(
+    addr: std::net::SocketAddr,
+    token: &str,
+) -> tokio_tungstenite::tungstenite::Message {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest as _};
+
+    let mut request = format!("ws://{addr}/v1/ws")
+        .into_client_request()
+        .expect("request");
+    request
+        .headers_mut()
+        .insert("origin", "null".parse().expect("header"));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request)
+        .await
+        .expect("a null origin may open the socket");
+    let hello = serde_json::json!({"type": "hello", "token": token, "client": "test"});
+    socket
+        .send(Message::Text(hello.to_string().into()))
+        .await
+        .expect("send");
+    socket.next().await.expect("a frame").expect("not an error")
+}
+
+#[tokio::test]
+async fn a_null_origin_pairs_over_the_socket_with_the_token() {
+    let addr = serve().await;
+    let reply = null_origin_hello(addr, TOKEN).await;
+    let text = reply.into_text().expect("text");
+    assert!(text.as_str().contains("\"type\":\"welcome\""), "{text}");
+}
+
+#[tokio::test]
+async fn a_null_origin_with_a_wrong_token_is_closed() {
+    use tokio_tungstenite::tungstenite::Message;
+    let addr = serve().await;
+    let reply = null_origin_hello(addr, "not-the-token").await;
+    let Message::Close(Some(frame)) = reply else {
+        panic!("expected a close, got {reply:?}");
+    };
+    assert_eq!(u16::from(frame.code), 1008);
+    assert_eq!(frame.reason.as_str(), "unauthorized");
+}
+
+#[tokio::test]
+async fn a_null_origin_is_refused_on_every_unauthenticated_route() {
+    for (method, path) in [
+        ("GET", "/v1/health"),
+        ("OPTIONS", "/v1/health"),
+        ("OPTIONS", "/v1/ws"),
+        ("GET", "/v1/ws"),
+    ] {
+        let response = app(false)
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("origin", "null")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+        assert!(
+            !response
+                .headers()
+                .contains_key("access-control-allow-origin"),
+            "{method} {path}"
+        );
+    }
+    // The REST surface too, even with the token: a page with an opaque origin gets the socket
+    // and nothing else.
+    let response = app(true)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/plugins/list")
+                .header("origin", "null")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .expect("request"),
+        )
+        .await
+        .expect("response");
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
