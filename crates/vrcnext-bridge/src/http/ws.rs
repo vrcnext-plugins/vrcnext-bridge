@@ -84,7 +84,12 @@ struct Session {
 async fn session(mut socket: WebSocket, state: Arc<AppState>, caller: Caller) {
     let accepted = match handshake(&mut socket, &state).await {
         Ok(accepted) => accepted,
-        Err(refusal) => {
+        Err(Opening::Closed) => {
+            // A probe: opened and closed without a word. The upgrade already paid its token.
+            log::debug!("socket closed before its hello");
+            return;
+        }
+        Err(Opening::Refused(refusal)) => {
             // Charged before the close so that a peer looping on reconnects pays per attempt.
             state.guard.penalise(caller);
             log::warn!("socket refused: {}", refusal.close_reason());
@@ -165,12 +170,23 @@ async fn session(mut socket: WebSocket, state: Arc<AppState>, caller: Caller) {
 /// Only a text frame can be a hello. A close, a binary frame, a transport error or silence past
 /// the deadline all count as "no hello": the peer is told which with the close reason, and
 /// nothing it sent is dispatched.
-async fn handshake(socket: &mut WebSocket, state: &AppState) -> Result<Accepted, HelloRefusal> {
+/// Why a socket never reached a session.
+enum Opening {
+    /// The peer closed cleanly (or hung up) before sending anything, as the host's probe does.
+    Closed,
+    /// The first frame was missing, late or wrong.
+    Refused(HelloRefusal),
+}
+
+async fn handshake(socket: &mut WebSocket, state: &AppState) -> Result<Accepted, Opening> {
     let first = tokio::time::timeout(HELLO_DEADLINE, socket.recv()).await;
-    let Ok(Some(Ok(Message::Text(text)))) = first else {
-        return Err(HelloRefusal::HelloRequired);
-    };
-    check_hello(text.as_str(), state.guard.token())
+    match first {
+        Ok(None | Some(Ok(Message::Close(_)))) => Err(Opening::Closed),
+        Ok(Some(Ok(Message::Text(text)))) => {
+            check_hello(text.as_str(), state.guard.token()).map_err(Opening::Refused)
+        }
+        _ => Err(Opening::Refused(HelloRefusal::HelloRequired)),
+    }
 }
 
 /// Serialise and write one frame.

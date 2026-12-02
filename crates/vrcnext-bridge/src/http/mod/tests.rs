@@ -293,3 +293,30 @@ async fn opaque_origins_are_refused_on_every_unauthenticated_route() {
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{origin}");
     }
 }
+
+#[tokio::test]
+async fn a_probe_that_closes_without_a_hello_costs_only_its_upgrade() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    let addr = serve().await;
+    // Burst 10: eight probes at one token each leave room for the real hello; at two each
+    // (upgrade plus a penalty) the hello's upgrade would be refused.
+    for _ in 0..8 {
+        let mut request = format!("ws://{addr}/v1/ws")
+            .into_client_request()
+            .expect("request");
+        request
+            .headers_mut()
+            .insert("origin", "file://".parse().expect("header"));
+        let (mut socket, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("probe opens");
+        socket.close(None).await.expect("close");
+        while socket.next().await.is_some() {}
+        let _ = socket.flush().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let reply = opaque_origin_hello(addr, "file://", TOKEN).await;
+    let text = reply.into_text().expect("text");
+    assert!(text.as_str().contains("\"type\":\"welcome\""), "{text}");
+}
